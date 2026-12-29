@@ -216,10 +216,28 @@ class HNSW {
         return res;
     }
 
-    std::vector<int> selectNbrs(std::vector<std::pair<float,int>>& cands, int maxM) {
-        std::vector<int> r;
-        for (int i = 0; i < std::min((int)cands.size(), maxM); i++)
-            r.push_back(cands[i].second);
+    // HNSW paper Algorithm 4 (with keepPrunedConnections): a candidate is
+    // selected only if it is closer to q than to every already-selected
+    // neighbor. Plain closest-M selection makes all edges point into the
+    // same dense region, which severs inter-cluster links and fragments the
+    // graph on clustered data (recall plateaus no matter how big ef gets).
+    // The diversity requirement keeps long-range edges alive; leftover
+    // slots are refilled with the closest pruned candidates.
+    std::vector<int> selectNbrs(const std::vector<float>& q,
+                                const std::vector<std::pair<float,int>>& cands,
+                                int maxM, DistFn dist) {
+        std::vector<int> r, pruned;
+        for (auto& [dq, cid] : cands) {              // cands sorted by dist asc
+            if ((int)r.size() >= maxM) break;
+            bool diverse = true;
+            for (int rid : r)
+                if (dist(G[cid].item.emb, G[rid].item.emb) < dq) {
+                    diverse = false; break;
+                }
+            (diverse ? r : pruned).push_back(cid);
+        }
+        for (size_t i = 0; (int)r.size() < maxM && i < pruned.size(); i++)
+            r.push_back(pruned[i]);
         return r;
     }
 
@@ -245,7 +263,7 @@ public:
         for (int lc = std::min(topLayer, lvl); lc >= 0; lc--) {
             auto W   = searchLayer(item.emb, ep, ef_build, lc, dist);
             int maxM = (lc == 0) ? M0 : M;
-            auto sel = selectNbrs(W, maxM);
+            auto sel = selectNbrs(item.emb, W, maxM, dist);
             G[id].nbrs[lc] = sel;
 
             for (int nid : sel) {
@@ -258,9 +276,7 @@ public:
                     for (int c : conn) if (G.count(c))
                         ds.push_back({dist(G[nid].item.emb, G[c].item.emb), c});
                     std::sort(ds.begin(), ds.end());
-                    conn.clear();
-                    for (int i = 0; i < maxM && i < (int)ds.size(); i++)
-                        conn.push_back(ds[i].second);
+                    conn = selectNbrs(G[nid].item.emb, ds, maxM, dist);
                 }
             }
             if (!W.empty()) ep = W[0].second;
@@ -370,7 +386,8 @@ public:
     struct SearchOut { std::vector<Hit> hits; long long us; std::string algo, metric; };
 
     SearchOut search(const std::vector<float>& q, int k,
-                     const std::string& metric, const std::string& algo)
+                     const std::string& metric, const std::string& algo,
+                     int ef = 50)
     {
         std::lock_guard<std::mutex> lk(mu);
         auto dfn = getDistFn(metric);
@@ -379,7 +396,7 @@ public:
         std::vector<std::pair<float,int>> raw;
         if      (algo == "bruteforce") raw = bf.knn(q, k, dfn);
         else if (algo == "kdtree")     raw = kdt.knn(q, k, dfn);
-        else                           raw = hnsw.knn(q, k, 50, dfn);
+        else                           raw = hnsw.knn(q, k, ef, dfn);
 
         long long us = std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::high_resolution_clock::now() - t0).count();
@@ -799,8 +816,11 @@ int main() {
         try { k = std::stoi(req.get_param_value("k")); } catch (...) {}
         auto metric = req.get_param_value("metric"); if (metric.empty()) metric = "cosine";
         auto algo   = req.get_param_value("algo");   if (algo.empty())   algo   = "hnsw";
+        int ef = 50;  // HNSW beam width at layer 0: recall/latency trade-off
+        try { ef = std::stoi(req.get_param_value("ef")); } catch (...) {}
+        if (ef < 1) ef = 50;
 
-        auto out = db.search(q, k, metric, algo);
+        auto out = db.search(q, k, metric, algo, ef);
         std::ostringstream ss;
         ss << "{\"results\":[";
         for (size_t i = 0; i < out.hits.size(); i++) {
